@@ -137,6 +137,8 @@ python compile_shaders.py --shader-dir build\ALL-WITH-AUTO-DEPLOYMENT\aio\Shader
 - `--fxc`: Path to `fxc.exe` (optional if in PATH).
 - `--strip-debug-defines`: Remove debug defines (e.g., `D3DCOMPILE_DEBUG`).
 - `--optimization-level`: Optimization level (0-3, default: 1 or 3 if stripping debug defines).
+- `--skip-optimization`: Comma-separated `FILE:TYPE` pairs compiled with `/Od` instead (e.g., `Lighting.hlsl:PSHADER`).
+- `--skip-optimization-suppress-warnings`: Warning codes suppressed only for those `/Od` shaders (e.g., `X4000`, which `/Od` reports for early returns).
 - `--force-partial-precision`: Use 16-bit floats for performance.
 - `--extra-includes`: Comma-separated list of additional include directories for `fxc.exe` (these will be added as `/I` flags in addition to the shader's parent directory and shader-dir).
 - `--dedupe`: Compile one representative per group of variants whose preprocessed text is identical, then reuse its blob and diagnostics for the other members. Off by default.

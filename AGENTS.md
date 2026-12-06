@@ -117,6 +117,8 @@ python -m hlslkit.compile_shaders \
 - `--fxc`: Path to fxc.exe (if not in PATH)
 - `--strip-debug-defines`: Remove debug defines
 - `--optimization-level`: Optimization level (0-3)
+- `--skip-optimization`: `FILE:TYPE` pairs compiled with `/Od` (e.g., Lighting.hlsl:PSHADER)
+- `--skip-optimization-suppress-warnings`: Warning codes suppressed only for those `/Od` shaders
 - `--extra-includes`: Additional include directories
 - `--timing-report`: Path to write a JSON per-shader compile-time report (see below)
 

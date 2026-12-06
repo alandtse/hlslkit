@@ -158,7 +158,7 @@ def preprocess_variant(
 def group_variants(
     tasks: list[tuple],
     preprocess: Callable[[tuple], str | None],
-    optimization_level: str,
+    optimization_level: str | Callable[[tuple], str],
     force_partial_precision: bool,
     max_workers: int,
 ) -> tuple[list[list[int]], int]:
@@ -167,7 +167,8 @@ def group_variants(
     Args:
         tasks: (file, type, entry, defines) tasks.
         preprocess: Callable taking a task and returning preprocessed text or None.
-        optimization_level: fxc optimization level shared by every task.
+        optimization_level: fxc optimization level shared by every task, or a
+            callable returning one task's level.
         force_partial_precision: Whether ``/Gfp`` is shared by every task.
         max_workers: Worker-pool size to reuse for preprocessing.
 
@@ -196,7 +197,7 @@ def group_variants(
                 keys[index] = variant_key(
                     strip_line_directives(text),
                     tasks[index][1],
-                    optimization_level,
+                    optimization_level(tasks[index]) if callable(optimization_level) else optimization_level,
                     force_partial_precision,
                 )
 

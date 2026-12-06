@@ -55,6 +55,7 @@ stop_event = threading.Event()
 
 WARNING_REGEX = r"^(.*?)\((\d+(?:,\d+(?:-\d+)?|\:\d+)?)\): warning (\w+): (.+)$"
 ERROR_REGEX = r"^(.*?)\((\d+(?:,\d+(?:-\d+)?|\:\d+)?)\): error (\w+): (.+)$"
+SKIP_OPTIMIZATION_LEVEL = "d"
 
 try:
     from gooey import Gooey, GooeyParser
@@ -317,13 +318,14 @@ def compile_shader(
         shader_dir (str): Directory containing shader files.
         debug (bool): Enable debug logging.
         strip_debug_defines (bool): Strip debug-related defines.
-        optimization_level (str): Optimization level (0-3).
+        optimization_level (str): Optimization level (0-3), or ``d`` for ``/Od``.
         force_partial_precision (bool): Force 16-bit precision.
         debug_defines (set[str] | None): Set of debug defines to strip.
         extra_includes (list[str] | None): List of additional include directories.
 
     Returns:
-        dict[str, any]: Compilation result with file, entry, type, log, success, and command.
+        dict[str, any]: Compilation result with file, entry, type, log, success, command and
+        optimization level.
 
     Example:
         >>> compile_shader("fxc.exe", "test.hlsl", "PSHADER", "main:1234", [], "build", "src")
@@ -432,7 +434,38 @@ def compile_shader(
         "success": success,
         "cmd": cmd,
         "duration_seconds": duration_seconds,
+        "optimization_level": optimization_level,
     }
+
+
+def parse_skip_optimization(value: str) -> frozenset[tuple[str, str]]:
+    """Parse ``--skip-optimization`` into (lowercase file name, shader type) pairs.
+
+    Args:
+        value: Comma-separated ``FILE:TYPE`` items, e.g. ``Lighting.hlsl:PSHADER``.
+
+    Returns:
+        frozenset[tuple[str, str]]: The pairs to compile with ``/Od``.
+
+    Raises:
+        ValueError: An item is not ``FILE:TYPE`` with a known shader type; the item is the message.
+    """
+    pairs = set()
+    for item in (part.strip() for part in value.split(",")):
+        if not item:
+            continue
+        file_name, _, shader_type = item.rpartition(":")
+        if not file_name or shader_type.upper() not in _SHADER_MODELS:
+            raise ValueError(item)
+        pairs.add((os.path.basename(file_name).lower(), shader_type.upper()))
+    return frozenset(pairs)
+
+
+def task_optimization_level(task: tuple, args: argparse.Namespace) -> str:
+    """Return the fxc optimization level for a (file, type, entry, defines) task."""
+    if (os.path.basename(task[0]).lower(), task[1].upper()) in getattr(args, "skip_optimization_set", frozenset()):
+        return SKIP_OPTIMIZATION_LEVEL
+    return args.optimization_level
 
 
 def parse_shader_configs(config_file: str) -> list[tuple]:
@@ -749,6 +782,7 @@ def process_warnings_and_errors(
     baseline_warnings: dict,
     suppress_warnings: list[str],
     defines_lookup: dict,
+    unoptimized_suppress_warnings: list[str] | None = None,
 ) -> tuple[list[dict], dict, dict, int]:
     """Process warnings and errors from shader compilation results.
 
@@ -757,6 +791,8 @@ def process_warnings_and_errors(
         baseline_warnings (dict): Baseline warnings for comparison.
         suppress_warnings (list[str]): Warning codes to suppress.
         defines_lookup (dict): Lookup table for shader defines.
+        unoptimized_suppress_warnings (list[str] | None): Extra codes suppressed only in
+            results compiled with ``/Od``.
 
     Returns:
         tuple[list[dict], dict, dict, int]: New warnings, all warnings, errors, and suppressed warning count.
@@ -766,17 +802,19 @@ def process_warnings_and_errors(
     new_warnings_dict = {}
     suppressed_warnings_count = 0
     suppress_warnings = [code.lower() for code in (suppress_warnings or [])]
+    unoptimized_suppress = suppress_warnings + [code.lower() for code in (unoptimized_suppress_warnings or [])]
 
     for result in results:
         if not result.get("log"):
             continue
+        unoptimized = result.get("optimization_level") == SKIP_OPTIMIZATION_LEVEL
         log_lines = result["log"].splitlines()
         for line in log_lines:
             all_warnings, new_warnings_dict, suppressed_warnings_count = process_single_warning(
                 line,
                 result,
                 baseline_warnings,
-                suppress_warnings,
+                unoptimized_suppress if unoptimized else suppress_warnings,
                 all_warnings,
                 new_warnings_dict,
                 suppressed_warnings_count,
@@ -1127,6 +1165,17 @@ def parse_arguments(default_jobs: int) -> argparse.Namespace:
         help="Optimization level (0=none, 1=default, 2=aggressive, 3=max)",
     )
     parser.add_argument(
+        "--skip-optimization",
+        default=defaults.get("skip-optimization", ""),
+        help="Comma-separated FILE:TYPE pairs compiled with /Od instead of --optimization-level "
+        "(e.g., Lighting.hlsl:PSHADER,Effect.hlsl:PSHADER)",
+    )
+    parser.add_argument(
+        "--skip-optimization-suppress-warnings",
+        default=defaults.get("skip-optimization-suppress-warnings", ""),
+        help="Comma-separated warning codes suppressed only for --skip-optimization shaders (e.g., X4000)",
+    )
+    parser.add_argument(
         "--force-partial-precision",
         action="store_true",
         default=defaults.get("force-partial-precision", False),
@@ -1231,6 +1280,11 @@ def parse_arguments(default_jobs: int) -> argparse.Namespace:
         args.debug_defines_set = None
 
     args.changed_files_list = parse_changed_files(args.changed_files)
+
+    try:
+        args.skip_optimization_set = parse_skip_optimization(args.skip_optimization)
+    except ValueError as error:
+        parser.error(f"--skip-optimization: expected FILE:TYPE with TYPE in {sorted(_SHADER_MODELS)}, got {error}")
 
     return args
 
@@ -1518,7 +1572,7 @@ def _compile_task_args(task: tuple, args: argparse.Namespace, shader_dir: str, o
         shader_dir,
         args.debug,
         args.strip_debug_defines,
-        args.optimization_level,
+        task_optimization_level(task, args),
         args.force_partial_precision,
         args.debug_defines_set,
         extra_includes,
@@ -1653,7 +1707,7 @@ def _prepare_dedupe_groups(args: argparse.Namespace, tasks: list[tuple], max_wor
     groups, failures = dedupe.group_variants(
         tasks,
         preprocess,
-        optimization_level=args.optimization_level,
+        optimization_level=lambda task: task_optimization_level(task, args),
         force_partial_precision=args.force_partial_precision,
         max_workers=max_workers,
     )
@@ -1822,6 +1876,7 @@ def analyze_and_report_results(
     output_dir: str,
     suppress_warnings: list[str],
     max_warnings: int,
+    unoptimized_suppress_warnings: list[str] | None = None,
 ) -> tuple[int, int, int]:
     """Analyze compilation results and report warnings and errors.
 
@@ -1831,6 +1886,8 @@ def analyze_and_report_results(
         output_dir (str): Output directory for logs.
         suppress_warnings (list[str]): Warning codes to suppress.
         max_warnings (int): Maximum allowed new warnings.
+        unoptimized_suppress_warnings (list[str] | None): Extra codes suppressed only in
+            results compiled with ``/Od``.
 
     Returns:
         tuple[int, int, int]: Exit code, total new warnings, and error count.
@@ -1838,7 +1895,7 @@ def analyze_and_report_results(
     baseline_warnings = load_baseline_warnings(config_file)
     defines_lookup = build_defines_lookup(config_file)
     new_warnings, _all_warnings, errors, suppressed_warnings_count = process_warnings_and_errors(
-        results, baseline_warnings, suppress_warnings, defines_lookup
+        results, baseline_warnings, suppress_warnings, defines_lookup, unoptimized_suppress_warnings
     )
     log_new_issues(new_warnings, errors, results, output_dir, defines_lookup)
 
@@ -2108,6 +2165,22 @@ def _maybe_write_timing_report(results: list[dict], timing_report_path: str) -> 
         logging.exception("Failed to write timing report")
 
 
+def _report(args: argparse.Namespace, results: list[dict]) -> tuple[int, int, int]:
+    """Run analyze_and_report_results with the command line's warning settings."""
+
+    def codes(value: str) -> list[str]:
+        return [code.strip() for code in value.split(",") if code.strip()]
+
+    return analyze_and_report_results(
+        results,
+        args.config,
+        args.output_dir,
+        codes(args.suppress_warnings),
+        args.max_warnings,
+        codes(getattr(args, "skip_optimization_suppress_warnings", "")),
+    )
+
+
 def main() -> int:
     """Main entry point for the shader compilation script.
 
@@ -2120,20 +2193,14 @@ def main() -> int:
     results = run_compilation(args, cpu_count, physical_cores, is_ci)
 
     if stop_event.is_set() and results:
-        suppress_warnings = [code.strip() for code in args.suppress_warnings.split(",") if code.strip()]
-        exit_code, _total_new_warnings, _error_count = analyze_and_report_results(
-            results, args.config, args.output_dir, suppress_warnings, args.max_warnings
-        )
+        exit_code, _total_new_warnings, _error_count = _report(args, results)
         _maybe_write_timing_report(results, args.timing_report)
         logging.warning("Compilation was interrupted")
         if getattr(args, "dedupe_verify_failed", False):
             exit_code = 1
         return exit_code
 
-    suppress_warnings = [code.strip() for code in args.suppress_warnings.split(",") if code.strip()]
-    exit_code, _total_new_warnings, _error_count = analyze_and_report_results(
-        results, args.config, args.output_dir, suppress_warnings, args.max_warnings
-    )
+    exit_code, _total_new_warnings, _error_count = _report(args, results)
     _maybe_write_cache_manifest(args)
     _maybe_write_timing_report(results, args.timing_report)
     if getattr(args, "dedupe_verify_failed", False):
